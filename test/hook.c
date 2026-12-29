@@ -106,7 +106,7 @@ static uint8_t *pool_slots, *arena;
 static int arena_used;
 static struct { uint32_t hash; uint8_t *at; int asked, loaded, wait; } dicts[16];
 static int dict_count, requested, released;
-static int second_gun, far_gun;
+static int second_gun, far_gun, someone, friendly, relation, blocked, strike;
 static float walk_speed;
 static uint32_t weapon_clip, playing_dict, playing_clip; static DWORD playing_since;
 #define CLIP_MS 400
@@ -196,6 +196,14 @@ API uint64_t *nativeCall(void)
     case 0x650F4A03C4C6F56C: want(3, 1); if (cells[2] > 17) printf("ERROR: attach point\n"), exit(4); if (!cells[2]) result[0] = GUN0, result[1] = GUN1; else if (cells[2] == (uint64_t)second_gun) result[0] = GUN0 + 1, result[1] = GUN1; break;
     case 0xECDA45FE2912BC38: want(2, 1); break;
     case 0x6C660BB25792A0F9: { want(3, 0); float v[4] = { 0, 1, cells[0] == GUN0 ? 20 : second_gun == 9 && far_gun ? 13 : 11, 0 }; memcpy(result, v, 16); break; }
+    case 0xED6802C6E75C1611: want(2, 1); if (someone == 2) result[0] = GUN0 + 1, result[1] = GUN1; break;
+    case 0x58807E9B3CC54789: want(10, 0); if (someone == 1) { uint64_t *out = (uint64_t *)cells[5]; out[0] = GUN0 + 1, out[1] = GUN1; result[0] = 1; } break;
+    case 0x0667F0282335E6E2: want(4, 1); result[0] = strike == 2 || (strike == 1 && cells[2]); break;
+    case 0xD225B15A307E896E: want(2, 0); result[0] = 0; break;
+    case 0x5C8A0210F5D85AB9: want(2, 0); result[0] = 1; break;
+    case 0x3FC6097E26843D85: want(6, 1); result[0] = friendly; break;
+    case 0xF1508EDE145A52C5: want(4, 0); if (cells[0] != GUN0 + 1) printf("ERROR: relationship asked the wrong way\n"), exit(4); result[0] = relation; break;
+    case 0x17E941E849DD4541: want(3, 0); result[0] = blocked; break;
     case 0x5ACC207E04945AEF: want(2, 1), memcpy(result, &walk_speed, 4); break;
     case 0xD1F0E9882BD42914: want(2, 0), result[0] = dirt | ((cells[0] == GUN0 || cells[0] == GUN0 + 1) && cells[1] == GUN1); break;
     case 0x376D4AEC811ACEE7: want(3, 1), result[0] = dirt | (cells[2] == 48 || (head < 1.2f && cells[2] == 777)); break;
@@ -218,7 +226,7 @@ API uint64_t *nativeCall(void)
         want(3, 1); const uint8_t *p = (const uint8_t *)cells[2]; float f[9]; memcpy(f, p + 0x10, 16); uint32_t u[2]; memcpy(u, p + 8, 8);
         float over; memcpy(&over, p + 0x50, 4); int i = find_dict(u[0]);
         if (i < 0 || !dicts[i].loaded) printf("ERROR: played from a dictionary that is not loaded\n"), exit(4);
-        if (f[0] != 0 || f[1] != 1 || f[2] != 1 || *(int32_t *)(p + 0x28) != -1 || *(uint64_t *)(p + 0x38) != 0 || *(uint64_t *)(p + 0x40) != 0x80011 || *(uint64_t *)(p + 0x48) != 0x8000 || over != -1 || p[0x88]) printf("ERROR: wrong parameters\n"), exit(4);
+        if (f[0] != 0 || f[1] != 1 || f[2] != 1 || *(int32_t *)(p + 0x28) != -1 || *(uint64_t *)(p + 0x38) != 0 || *(uint64_t *)(p + 0x40) != 0x80011 || *(uint64_t *)(p + 0x48) != (weapon == 0x362C337E ? 0x10000 : weapon == 0xF6F083A9 ? 0 : 0x8000) || *(uint32_t *)(p + 0x1C) != (weapon == 0xF6F083A9 ? joaat("bonemask_head_neck_and_arms") : 0) || over != -1 || p[0x88]) printf("ERROR: wrong parameters\n"), exit(4);
         printf("    plays %08x of %08x\n", u[1], u[0]);
         // A name that was only guessed does not run.
         if (dicts[i].at) playing_dict = u[0], playing_clip = u[1], playing_since = GetTickCount();
@@ -300,6 +308,7 @@ API int run(int argc, char **argv)
     begin("capacity unknown, the game reloads"), action = joaat("input_reload"), frames(5), on = 0x739BA6AEDB4EFF39, frames(20), on = 0, action = 0, frames(60), max_rounds = 30;
     begin("held button"), tap(90);
     begin("no weapon"), take(0), tap(5);
+    begin("sniper rifle"), take(0xF6F083A9), tap(5), frames(120);
     begin("rifle of another type"), take(0x01B42DD9), tap(5), frames(120);
     begin("submachine gun, off"), take(0x5EA6E528), tap(5);
     begin("unknown weapon, group shotgun"), take(0x11112222), tap(5);
@@ -317,7 +326,35 @@ API int run(int argc, char **argv)
         on = stops[i].hash, tap(5), on = 0, frames(3);
         last_line[0] = 0, tap(5), on = stops[i].hash, frames(2), on = 0, frames(3);
     }
+    begin("a person nearby, no fight"), someone = 1, tap(5), frames(80);
+    begin("a person nearby, a fight begins"), tap(5), frames(5), on = 0xE152AEA6B1DF64D3, frames(60), on = 0;
+    frames(400);
+    begin("a melee target, a fight begins"), someone = 2, tap(5), frames(5), on = 0xE152AEA6B1DF64D3, frames(60), on = 0, someone = 0;
+    frames(400);
+    begin("a fight begins while it plays"), tap(5), frames(5), on = 0xE152AEA6B1DF64D3, frames(10), on = 0;
+    frames(400);
+    begin("a press at someone while it plays"), tap(5), frames(5), someone = 1, tap(5), frames(60), someone = 0;
+    begin("an object is kicked"), tap(5), frames(3), strike = 1, frames(60), strike = 0;
+    frames(400);
+    begin("a press during a strike"), strike = 2, frames(3), tap(5), frames(60), strike = 0;
+    begin("a press just after a strike"), tap(5);
+    begin("a press some time after a strike"), frames(400), tap(5), frames(100);
+    begin("a pause while it plays"), tap(5), frames(3), Sleep(3500), frames(40);
+    begin("an object as the target is kicked"), someone = 2, tap(5), frames(3), strike = 1, frames(60), strike = someone = 0;
+    frames(400);
+    frames(100);
+    someone = 1;
+    begin("a friend nearby"), friendly = 1, tap(5), frames(60), friendly = 0;
+    begin("someone on good terms nearby"), relation = 2, tap(5), frames(60), relation = 0;
+    begin("someone blocked as a target nearby"), blocked = 1, tap(5), frames(60), blocked = 0;
+    begin("a stranger nearby"), relation = 3, tap(5), frames(5), on = 0xE152AEA6B1DF64D3, frames(60), on = 0, relation = 0;
+    frames(400);
+    someone = 0;
+    walk_speed = 2.5f;
+    begin("a rifle in a fast walk"), tap(5), frames(100);
+    walk_speed = 0;
     begin("melee prevents the start"), on = 0xE152AEA6B1DF64D3, tap(5), on = 0;
+    frames(400);
     begin("interrupted by the aim button"), tap(5), action = joaat("input_aim"), frames(2), action = 0, frames(3);
     begin("interrupted by the attack button"), tap(5), action = joaat("input_attack"), frames(2), action = 0, frames(3);
     begin("interrupted by another weapon"), tap(5), take(0x5DD5E66D), frames(3), take(0x298D4E30);

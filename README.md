@@ -10,8 +10,10 @@ It is cosmetic only: ammunition and magazine are never changed.
 Press the reload button with a full magazine. A separate key and controller button can be set in
 the ini. You can walk while the animation plays.
 
-It does not start while you aim, shoot, reload, run, drive, swim or hold a weapon in each hand, or
-in a cutscene. Aiming, shooting or running stops it at once.
+It does not start while you aim, shoot, reload, fight, run, drive, swim or hold a weapon in each
+hand, or in a cutscene. Aiming, shooting, fighting or running stops it at once. On a controller the
+reload button is also the melee button: with someone next to you whom you can hit, the animation
+starts 0.4 s later, and only if no fight begins. A blow or a kick stops it, whatever you hit.
 
 | Weapons | By default |
 |---|---|
@@ -38,7 +40,7 @@ To remove it, delete `ChamberCheckOnDemand.asi`, `.ini` and `.log`.
 - `Log`: 1 writes events to `ChamberCheckOnDemand.log`
 - `ReloadButton`: 1 plays the check on the reload button with a full magazine
 - `Key`, `PadButton`: a separate key and controller button or combination, for example `K` and `LB+Down`
-- `ClipCarbine`, `ClipAssault`, `ClipPistol`, `ClipPump`: one chosen animation by name; empty plays all of them in turn
+- `ClipCarbine`, `ClipAssault`, `ClipPistol`, `ClipPump`: one chosen animation by name; empty plays all of them in turn, for pistols `rack_03`
 - `Test`: 1 shows on the screen which animation plays, or why none does
 - `[Weapons]`, `[Experimental]`: 1 or 0 for each type of weapon
 

@@ -1,13 +1,15 @@
 //! The work of one frame: buttons, conditions, the animation and the text on the screen.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::anim::{Anim, Told};
+use crate::anim::{Anim, CLOCK, Layer, Told};
 use crate::conditions;
 use crate::input::{self, Button, Edge, Pads};
 use crate::mem::Live;
 use crate::settings::Ini;
+use crate::title::Class;
 use crate::vh::{Api, Ped};
 use crate::{log, say, title};
 
@@ -20,6 +22,21 @@ const ROW: u8 = 3;
 const WATCHED: u64 = 1000;
 /// Within this time the game starts to reload.
 const RELOAD_BEGINS: u64 = 250;
+/// Within this time the game starts to fight.
+const MELEE_BEGINS: u64 = 400;
+
+/// How long the game's reports about a blow are followed after a press of the reload button (ms).
+const STRIKE_WATCHED: u64 = 1500;
+/// For this time after a fight the reload button still counts as a blow (ms).
+const FIGHT_LASTS: u64 = 1500;
+/// The most that one frame moves the clock (ms); a longer gap is a pause.
+const LONGEST_FRAME: u64 = 250;
+
+/// Follows for the log what the game reports after a press of the reload button.
+struct Strike {
+    since: u64,
+    last: String,
+}
 
 /// Records whether the game reloads by itself after the reload button with a full magazine.
 struct Watch {
@@ -32,7 +49,9 @@ pub struct Script {
     base: u64,
     ini: Ini,
     anim: Anim,
-    started: Instant,
+    last_frame: Instant,
+    /// When the character last fought.
+    fought: Option<u64>,
     reload: Button,
     key: Button,
     pad: Button,
@@ -42,7 +61,9 @@ pub struct Script {
     playing: u32,
     text: Option<(Vec<String>, Instant)>,
     watch: Option<Watch>,
-    /// Since when the reload button is down with a magazine of unknown capacity.
+    strike: Option<Strike>,
+    /// When the animation starts after a press of the reload button that the game may use itself:
+    /// to reload a magazine of unknown capacity, or to hit someone.
     waits: Option<u64>,
     /// Weapons without an entry in the table that were already logged.
     unknown: Vec<u32>,
@@ -55,7 +76,8 @@ impl Script {
             base,
             ini,
             anim: Anim::new(base),
-            started: Instant::now(),
+            last_frame: Instant::now(),
+            fought: None,
             reload: Button::default(),
             key: Button::default(),
             pad: Button::default(),
@@ -63,6 +85,7 @@ impl Script {
             playing: 0,
             text: None,
             watch: None,
+            strike: None,
             waits: None,
             unknown: Vec::new(),
             broken: false,
@@ -96,7 +119,12 @@ impl Script {
             }
             log::mute(!self.ini.now.log);
         }
-        let now = self.started.elapsed().as_millis() as u64;
+        let passed = (self.last_frame.elapsed().as_millis() as u64).min(LONGEST_FRAME);
+        // Less than a millisecond is left for the next frame.
+        if passed > 0 {
+            self.last_frame = Instant::now();
+        }
+        let now = CLOCK.fetch_add(passed, Ordering::Relaxed) + passed;
         let ped = api.player();
         for told in self.anim.frame(api, ped) {
             self.tell(told);
@@ -110,6 +138,10 @@ impl Script {
             return;
         };
         self.observe(api, ped, now);
+        self.follow(api, ped, now);
+        if conditions::fighting(api, ped).is_some() {
+            self.fought = Some(now);
+        }
         if self.anim.busy()
             && let Some(why) = self.interruption(api, ped)
         {
@@ -160,11 +192,12 @@ impl Script {
             if self.reload.frame(input::action(api, input::RELOAD)) == Edge::Down {
                 self.reload_pressed(api, ped, now, &mut by);
             }
-            // Without a known capacity the game decides: a magazine that is not full is reloaded.
-            if let Some(since) = self.waits {
-                if conditions::reloading(api, ped) {
+            // The game decides: it reloads, or a fight begins, or the animation is played.
+            if let Some(until) = self.waits {
+                if let Some(why) = conditions::reloading(api, ped).then_some("reloading").or_else(|| conditions::hindrance(api, ped)) {
                     self.waits = None;
-                } else if now.saturating_sub(since) >= RELOAD_BEGINS {
+                    say!("reload button: not played, {why}");
+                } else if now >= until {
                     self.waits = None;
                     by = Some("ReloadButton");
                 }
@@ -179,10 +212,24 @@ impl Script {
         let Ok((_, hash)) = title::in_hand(&Live, self.base) else { return };
         match conditions::magazine(api, ped, hash) {
             Ok(m) if m.full() => {
-                *by = Some("ReloadButton");
+                let last = conditions::melee_report(api, ped);
+                say!("reload button: {last}");
+                self.strike = Some(Strike { since: now, last });
+                if self.fought.is_some_and(|t| now.saturating_sub(t) < FIGHT_LASTS) {
+                    say!("reload button: not played, a fight just now");
+                } else if conditions::someone_to_hit(api, ped) {
+                    if self.anim.busy() {
+                        self.anim.stop(api, Some(ped));
+                        say!("interrupted: melee");
+                    } else {
+                        self.waits = Some(now + MELEE_BEGINS);
+                    }
+                } else {
+                    *by = Some("ReloadButton");
+                }
                 self.watch.get_or_insert(Watch { since: now, first: None, frames: 0 });
             }
-            Ok(m) if m.max == 0 && m.rounds > 0 => self.waits = Some(now),
+            Ok(m) if m.max == 0 && m.rounds > 0 => self.waits = Some(now + RELOAD_BEGINS),
             // The game reloads.
             Ok(_) => {}
             Err(why) => self.refuse("reload button", &title::name_of(hash), why),
@@ -211,13 +258,14 @@ impl Script {
         if !self.ini.now.on(class) {
             return self.refuse(by, &name, "off in the ini for this weapon");
         }
-        if let Some(why) = conditions::hindrance_at_start(api, ped) {
+        if let Some(why) = conditions::hindrance(api, ped) {
             return self.refuse(by, &name, why);
         }
+        let speed = conditions::speed(api, ped);
         let (stance, height) = conditions::stance(api, ped);
         let magazine = conditions::magazine(api, ped, hash).map_or_else(str::to_owned, |m| format!("{}/{}", m.rounds, m.max));
         say!(
-            "{by}: {name} ({hash:#010x}), {}, magazine {magazine}, {} (head {} above the feet)",
+            "{by}: {name} ({hash:#010x}), {}, magazine {magazine}, {} (head {} above the feet), {speed:.2} m/s",
             family.label(),
             if stance.crouch { "crouching" } else { "standing" },
             height.map_or_else(|| "at an unknown height".to_owned(), |h| format!("{h:.2} m")),
@@ -226,6 +274,11 @@ impl Script {
         self.playing = hash;
         // Without a chosen clip they are played in turn.
         let only = self.ini.now.clip(family);
+        self.anim.layer = match class {
+            Class::Pistols => Layer::ByTags,
+            Class::Snipers => Layer::HeadAndArms,
+            _ => Layer::UpperBody,
+        };
         self.anim.play(api, ped, family, stance, only);
     }
 
@@ -248,6 +301,20 @@ impl Script {
             say!("reload button with a full magazine: the game reloaded by itself, first after {t} ms, in {} frames", w.frames);
         }
         self.watch = None;
+    }
+
+    fn follow(&mut self, api: &Api, ped: Ped, now: u64) {
+        let Some(s) = &mut self.strike else { return };
+        let after = now.saturating_sub(s.since);
+        if after > STRIKE_WATCHED {
+            self.strike = None;
+            return;
+        }
+        let report = conditions::melee_report(api, ped);
+        if report != s.last {
+            say!("{after} ms after the press: {report}");
+            s.last = report;
+        }
     }
 
     fn tell(&mut self, told: Told) {

@@ -25,7 +25,8 @@ Key =
 ; or Cross Circle Square Triangle L1 R1 L2 R2 Share Options. Empty: none.
 PadButton =
 
-; The clip for each weapon type, by its name. Empty: all of them in turn.
+; The clip for each weapon type, by its name. Empty: all of them in turn; for pistols rack_03, the
+; one that fits walking (the other one is rack).
 ClipCarbine =
 ClipAssault =
 ClipPistol =

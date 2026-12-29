@@ -16,6 +16,7 @@ const IS_AIM_CAM_ACTIVE: u64 = 0x46F6_1F88_9670_BA90;
 const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
 const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
 const IS_PED_IN_ANY_VEHICLE: u64 = 0xE2DA_35F4_6685_4298;
+const IS_PED_IN_MELEE_COMBAT: u64 = 0xE152_AEA6_B1DF_64D3;
 const IS_PED_RELOADING: u64 = 0x739B_A6AE_DB4E_FF39;
 
 /// Conditions that take the ped alone, in the order in which they are reported.
@@ -37,6 +38,7 @@ const PED: [(u64, &str); 13] = [
 
 const GET_CURRENT_PED_WEAPON_ENTITY_INDEX: u64 = 0x650F_4A03_C4C6_F56C;
 const DOES_ENTITY_EXIST: u64 = 0xD1F0_E988_2BD4_2914;
+const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 /// eWeaponAttachPoint: 0 and 1 are the hands, 14 and 16 their second places, the others holsters,
 /// the back and the belt.
 const ATTACH_POINTS: u64 = 18;
@@ -55,7 +57,6 @@ fn left_entity(api: &Api, ped: Ped) -> Option<Ped> {
 
 /// The distances of a weapon's origin to the left and the right hand.
 fn from_hands(api: &Api, ped: Ped, weapon: Ped) -> Option<[f32; 2]> {
-    const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
     let v = api.call(GET_ENTITY_COORDS, &[weapon[0], weapon[1], 1]);
     let at = [f32::from_bits(v[0] as u32), f32::from_bits((v[0] >> 32) as u32), f32::from_bits(v[1] as u32)];
     let [Some(left), Some(right)] = bones(api, ped, ["SKEL_L_Hand", "SKEL_R_Hand"]) else { return None };
@@ -107,6 +108,9 @@ pub fn hindrance(api: &Api, ped: Ped) -> Option<&'static str> {
     if api.flag(IS_PED_IN_ANY_VEHICLE, &[a, b, 0, 0, 0]) {
         return Some("in a vehicle");
     }
+    if let Some(why) = fighting(api, ped) {
+        return Some(why);
+    }
     if let Some(c) = PED.iter().find(|c| api.flag(c.0, &[a, b])) {
         return Some(c.1);
     }
@@ -120,11 +124,90 @@ pub fn hindrance(api: &Api, ped: Ped) -> Option<&'static str> {
     api.flag(IS_PLAYER_FREE_AIMING, &[api.call(PLAYER_ID, &[])[0]]).then_some("aiming (player)")
 }
 
-/// Conditions that only prevent the start.
-pub fn hindrance_at_start(api: &Api, ped: Ped) -> Option<&'static str> {
-    const IS_PED_IN_MELEE_COMBAT: u64 = 0xE152_AEA6_B1DF_64D3;
-    // The reload button on a controller is also the melee button.
-    hindrance(api, ped).or_else(|| api.flag(IS_PED_IN_MELEE_COMBAT, &ped).then_some("melee"))
+/// Whether the character strikes or kicks, whatever is hit. It is reported also where no fight
+/// is, as at an object.
+fn striking(api: &Api, ped: Ped) -> bool {
+    const IS_PED_PERFORMING_MELEE_ACTION: u64 = 0x0667_F028_2335_E6E2;
+    /// All flags: any kind of blow.
+    const ANY: u64 = u32::MAX as u64;
+    api.flag(IS_PED_PERFORMING_MELEE_ACTION, &[ped[0], ped[1], ANY, 0])
+}
+
+/// A fight or a single blow.
+pub fn fighting(api: &Api, ped: Ped) -> Option<&'static str> {
+    if api.flag(IS_PED_IN_MELEE_COMBAT, &ped) { Some("melee") } else { striking(api, ped).then_some("a strike") }
+}
+
+/// What the game reports about a blow, for the log.
+pub fn melee_report(api: &Api, ped: Ped) -> String {
+    const IS_ENTITY_A_PED: u64 = 0xD225_B15A_307E_896E;
+    const IS_ENTITY_AN_OBJECT: u64 = 0x5C8A_0210_F5D8_5AB9;
+    let target = match melee_target(api, ped) {
+        None => "none",
+        Some(t) if api.flag(IS_ENTITY_A_PED, &t) => "a person or an animal",
+        Some(t) if api.flag(IS_ENTITY_AN_OBJECT, &t) => "an object",
+        Some(_) => "something else",
+    };
+    format!("fight {}, strike {}, target {target}", u8::from(api.flag(IS_PED_IN_MELEE_COMBAT, &ped)), u8::from(striking(api, ped)))
+}
+
+fn melee_target(api: &Api, ped: Ped) -> Option<Ped> {
+    const GET_MELEE_TARGET_FOR_PED: u64 = 0xED68_02C6_E75C_1611;
+    Some(api.call(GET_MELEE_TARGET_FOR_PED, &ped)).filter(|t| *t != [0; 2] && api.flag(DOES_ENTITY_EXIST, t))
+}
+
+/// Why the game does not let the player hit this person, and the answers of the game for the log.
+fn protected(api: &Api, ped: Ped, who: Ped) -> (Option<&'static str>, String) {
+    const IS_FRIENDLY_WITH_PED: u64 = 0x3FC6_097E_2684_3D85;
+    const GET_RELATIONSHIP_BETWEEN_PEDS: u64 = 0xF150_8EDE_145A_52C5;
+    const GET_IS_BLOCKED_ENTITY_FOR_PLAYER_TARGETING: u64 = 0x17E9_41E8_49DD_4541;
+    let friendly = api.flag(IS_FRIENDLY_WITH_PED, &[ped[0], ped[1], who[0], who[1], 0, 0]);
+    let relation = api.call(GET_RELATIONSHIP_BETWEEN_PEDS, &[who[0], who[1], ped[0], ped[1]])[0] as u32;
+    let blocked = api.flag(GET_IS_BLOCKED_ENTITY_FOR_PLAYER_TARGETING, &[api.call(PLAYER_ID, &[])[0], who[0], who[1]]);
+    let why = if friendly {
+        Some("a friend")
+    } else if blocked {
+        Some("no target for the player")
+    } else {
+        // 1: respect, 2: like. 0 is companion, but also the answer to a failed query.
+        matches!(relation, 1 | 2).then_some("on good terms")
+    };
+    (why, format!("friendly {}, relationship {relation:#x}, blocked as a target {}", u8::from(friendly), u8::from(blocked)))
+}
+
+/// Whether the reload button may hit someone: on a controller it is also the melee button. The
+/// fight is reported only once it has begun, so the press alone does not tell the two apart.
+pub fn someone_to_hit(api: &Api, ped: Ped) -> bool {
+    const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+    /// Metres between the two characters. A target farther away is known by the native for it.
+    const REACH: f32 = 2.0;
+    let place = |who: Ped| {
+        let v = api.call(GET_ENTITY_COORDS, &[who[0], who[1], 1]);
+        [f32::from_bits(v[0] as u32), f32::from_bits((v[0] >> 32) as u32), f32::from_bits(v[1] as u32)]
+    };
+    let target = melee_target(api, ped);
+    let at = api.call(GET_ENTITY_COORDS, &[ped[0], ped[1], 1]);
+    // The last but one argument is a ped type in one description of the native and a switch in
+    // another; both forms are asked.
+    let near = [u64::MAX, 0].map(|kind| {
+        let mut found = [0u64; 4];
+        let out = found.as_mut_ptr() as u64;
+        let any = api.flag(GET_CLOSEST_PED, &[at[0], at[1], u64::from(REACH.to_bits()), 1, 1, out, 0, 0, kind, 0]);
+        // The native writes through the address.
+        let found = unsafe { std::ptr::read_volatile(&found) };
+        Some([found[0], found[1]]).filter(|f| any && *f != [0; 2])
+    });
+    let mut seen: Vec<Ped> = Vec::new();
+    let mut hit = false;
+    for (what, who) in [("melee target", target), ("person nearby", near[0]), ("person nearby", near[1])] {
+        let Some(who) = who.filter(|w| *w != ped && !seen.contains(w)) else { continue };
+        seen.push(who);
+        let away = place(ped).iter().zip(place(who)).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+        let (why, answers) = protected(api, ped, who);
+        crate::say!("{what} at {away:.1} m: {} ({answers})", why.unwrap_or("can be hit"));
+        hit |= why.is_none();
+    }
+    hit
 }
 
 pub fn reloading(api: &Api, ped: Ped) -> bool {
@@ -168,6 +251,12 @@ pub fn magazine(api: &Api, ped: Ped, weapon: u32) -> Result<Magazine, &'static s
         crate::say!("no capacity for weapon {weapon:#010x}: inventory {inventory}, by item {by_item}, by type {max}, rounds {}", rounds[0] as i32);
     }
     Ok(Magazine { rounds: rounds[0] as i32, max: max.max(0) })
+}
+
+/// Metres a second.
+pub fn speed(api: &Api, ped: Ped) -> f32 {
+    const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
+    f32::from_bits(api.call(GET_ENTITY_SPEED, &ped)[0] as u32)
 }
 
 const GET_ENTITY_BONE_INDEX_BY_NAME: u64 = 0x3893_EDB1_4535_7016;

@@ -42,12 +42,19 @@ const KEEP_LOCO: u64 = 1 << 4 | 1 << 19;
 /// A bit of `ik_flags` (eIkControlFlags): the clip only takes the upper body, so the legs keep
 /// walking.
 const IK_UPPER_BODY: u64 = 1 << 15;
+/// The same where the tags in the clip say so.
+const IK_UPPER_BODY_TAGS: u64 = 1 << 16;
+/// Name of a bone filter.
+const HEAD_AND_ARMS: &str = "BONEMASK_HEAD_NECK_AND_ARMS";
 
 /// Seconds.
 const BLEND_IN: f32 = 0.15;
 const BLEND_OUT: f32 = 0.2;
 /// The stopping natives take a rate, one over seconds; negative as in VISE's player.
 const STOP_RATE: f32 = -8.0;
+
+/// The clip for pistols unless another is chosen.
+const PISTOL_CLIP: &str = "rack_03";
 
 /// Names to try where the dictionary cannot be read. Guesses: nothing documents them.
 const GUESSES: [&str; 16] = [
@@ -89,6 +96,16 @@ impl Family {
             Family::Pump => "shotgun@pumpaction_01",
         }
     }
+}
+
+/// Which part of the body the clip takes; the rest walks. It differs by weapon, as the clips do
+/// not fit a fast walk equally well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Layer {
+    #[default]
+    UpperBody,
+    ByTags,
+    HeadAndArms,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -252,6 +269,8 @@ struct Current {
 }
 
 pub struct Player<M> {
+    /// For the next clip that starts.
+    pub layer: Layer,
     base: u64,
     memory: M,
     phase: Phase,
@@ -273,6 +292,7 @@ pub struct Player<M> {
 impl<M: Memory> Player<M> {
     pub fn with(base: u64, memory: M) -> Self {
         Player {
+            layer: Layer::default(),
             base,
             memory,
             phase: Phase::Idle,
@@ -596,8 +616,13 @@ impl<M: Memory> Player<M> {
         self.catalogs.insert(self.main.0, Catalog { clips, next, objects: Vec::new(), guessed: true });
     }
 
+    fn pistol(&self) -> bool {
+        self.main.1.contains("@pistol@")
+    }
+
     /// Chooses the clip and asks for its dictionary.
     fn select(&mut self, api: &impl Natives) {
+        let pistol = self.pistol();
         let main = self.main.0;
         let Some(catalog) = self.catalogs.get_mut(&main).filter(|c| !c.clips.is_empty()) else {
             self.fail(format!("{} holds no clips", self.main.1));
@@ -619,6 +644,8 @@ impl<M: Memory> Player<M> {
                     }
                 }
             }
+            // On the move the other clip for pistols holds the body too still.
+            None if let Some(i) = catalog.clips.iter().position(|c| pistol && c.short == PISTOL_CLIP) => (catalog.clips[i].clone(), i + 1),
             None => {
                 let i = catalog.next % of;
                 catalog.next = (i + 1) % of;
@@ -637,8 +664,16 @@ impl<M: Memory> Player<M> {
     fn start(&mut self, api: &impl Natives, ped: Ped) {
         let Some(c) = &self.current else { return };
         *self.params = Params::new(c.dict, c.clip);
+        match self.layer {
+            Layer::UpperBody => {}
+            Layer::ByTags => self.params.ik_flags = IK_UPPER_BODY_TAGS,
+            Layer::HeadAndArms => {
+                self.params.ik_flags = 0;
+                self.params.filter = joaat(HEAD_AND_ARMS);
+            }
+        }
         let p = &*self.params;
-        note!("play {} ({:#010x}), {} of {}, from {} ({:#010x}), {:.2} s, flags {:#x}/{:#x}/{:#x}", c.label, c.clip, c.number, c.of, c.dict_name, c.dict, c.length, p.anim_flags, p.secondary_flags, p.ik_flags);
+        note!("play {} ({:#010x}), {} of {}, from {} ({:#010x}), {:.2} s, flags {:#x}/{:#x}/{:#x}, filter {:#x}", c.label, c.clip, c.number, c.of, c.dict_name, c.dict, c.length, p.anim_flags, p.secondary_flags, p.ik_flags, p.filter);
         api.call(PLAY_ENTITY_SCRIPTED_ANIM, &[ped[0], ped[1], std::ptr::from_ref(p) as u64]);
         self.start_object(api, ped);
         let Some(c) = &self.current else { return };
@@ -772,14 +807,18 @@ impl Player<crate::mem::Live> {
     }
 }
 
+/// Milliseconds in which the game ran; `Script::frame` moves it on. It stands still while the
+/// game is paused, as the animations do.
+#[cfg(windows)]
+pub static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(windows)]
 impl Natives for crate::vh::Api {
     fn call(&self, hash: u64, cells: &[u64]) -> [u64; 2] {
         crate::vh::Api::call(self, hash, cells)
     }
     fn now(&self) -> u64 {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+        CLOCK.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// The two functions as VISE calls them: the module's own search by hash (vtable +0x10) and
     /// the address of a slot. Only for a module with 32-bit hashes (vtable +0xC8 says false).
