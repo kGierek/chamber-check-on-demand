@@ -1,0 +1,23 @@
+[package]
+name = "chamber-check-on-demand"
+version = "1.0.2"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "GTA VI mod: plays the chamber check animation of the weapon in hand at the press of a button."
+
+[lib]
+name = "ChamberCheckOnDemand"
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Diagnostics_Debug",
+  "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_Security",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_XboxController" ] }
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true
+codegen-units = 1
